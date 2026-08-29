@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Temple Dash — 2D Runner</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body {
+    width:100%; height:100%;
+    background: #1a0f0a;
+    overflow:hidden;
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    touch-action: none;
+  }
+  #gameContainer {
+    position:relative;
+    width:100%; height:100%;
+    display:flex; align-items:center; justify-content:center;
+  }
+  canvas {
+    background: linear-gradient(#8fd3ff 0%, #cdecff 55%, #e8c98a 55%, #c9a15a 100%);
+    display:block;
+    max-width:100%; max-height:100%;
+    box-shadow: 0 0 40px rgba(0,0,0,0.6);
+    border-radius: 6px;
+  }
+  #hud {
+    position:absolute; top:14px; left:0; right:0;
+    display:flex; justify-content:space-between; padding:0 20px;
+    color:#fff; font-weight:bold; font-size:20px;
+    text-shadow: 2px 2px 4px rgba(0,0,0,0.6);
+    pointer-events:none;
+  }
+  #overlay {
+    position:absolute; top:0; left:0; right:0; bottom:0;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    background: rgba(10,5,0,0.75);
+    color:#fff; text-align:center;
+    gap:16px;
+  }
+  #overlay h1 { font-size: 36px; color:#ffd27a; text-shadow: 2px 2px 6px #000; }
+  #overlay p { font-size: 16px; color:#eee; max-width:340px; line-height:1.5; }
+  #overlay button {
+    padding: 12px 28px;
+    font-size: 18px;
+    font-weight:bold;
+    border:none;
+    border-radius: 30px;
+    background: linear-gradient(#ffdd88, #d99a30);
+    color:#3a2200;
+    cursor:pointer;
+    box-shadow: 0 4px 0 #7a5410;
+  }
+  #overlay button:active { transform: translateY(3px); box-shadow: 0 1px 0 #7a5410; }
+  .hidden { display:none !important; }
+  #soundToggle {
+    pointer-events:auto;
+    background: rgba(0,0,0,0.35);
+    border: 2px solid rgba(255,255,255,0.5);
+    color:#fff;
+    font-size: 18px;
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    cursor: pointer;
+    line-height:1;
+  }
+  #soundToggle:active { transform: scale(0.92); }
+</style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="game" width="420" height="700"></canvas>
+  <div id="hud">
+    <div id="scoreDisplay">Score: 0</div>
+    <div id="progressDisplay">0%</div>
+    <div id="coinDisplay">Coins: 0</div>
+    <button id="soundToggle" title="Toggle sound">🔊</button>
+  </div>
+  <div id="overlay">
+    <h1 id="overlayTitle">Temple Dash</h1>
+    <p id="overlayText">Swipe or use arrow keys / A-D to switch lanes, Up/W to jump, Down/S to slide. Dodge obstacles and grab coins!</p>
+    <button id="overlayButton">Start Run</button>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var scoreDisplay = document.getElementById('scoreDisplay');
+  var coinDisplay = document.getElementById('coinDisplay');
+  var progressDisplay = document.getElementById('progressDisplay');
+  var overlay = document.getElementById('overlay');
+  var overlayTitle = document.getElementById('overlayTitle');
+  var overlayText = document.getElementById('overlayText');
+  var overlayButton = document.getElementById('overlayButton');
+  var soundToggle = document.getElementById('soundToggle');
+
+  var W = canvas.width, H = canvas.height;
+  var LANES = 3;
+  var laneWidth = W / LANES;
+  var groundY = H * 0.72;
+
+  var STATE = { MENU:'menu', RUNNING:'running', OVER:'over' };
+  var state = STATE.MENU;
+  var TEMPLE_LENGTH_MS = 90000; // survive this long (90s) to complete the run
+
+  var player, obstacles, coins, particles;
+  var score, coinCount, speed, spawnTimer, coinSpawnTimer, elapsed, stepTimer;
+  var lastTime = 0;
+  var rafId = null;
+
+  function resetGame(){
+    player = {
+      lane: 1,
+      x: laneWidth * 1 + laneWidth/2,
+      y: groundY,
+      width: 46,
+      height: 60,
+      vy: 0,
+      isJumping: false,
+      isSliding: false,
+      slideTimer: 0,
+      targetX: laneWidth * 1 + laneWidth/2
+    };
+    obstacles = [];
+    coins = [];
+    particles = [];
+    score = 0;
+    coinCount = 0;
+    speed = 6.2;
+    spawnTimer = 0;
+    coinSpawnTimer = 0;
+    elapsed = 0;
+    stepTimer = 0;
+  }
+
+  function laneX(lane){
+    return laneWidth * lane + laneWidth/2;
+  }
+
+  // ---------- SOUND ----------
+  // Everything here is synthesized with the Web Audio API, so there
+  // are no sound files to load and nothing that can 404 or fail to fetch.
+  var audioCtx = null;
+  var soundEnabled = true;
+
+  function ensureAudio(){
+    if (audioCtx) return;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    } catch (e) {
+      audioCtx = null; // sound just won't play; game still works fine
+    }
+  }
+
+  function resumeAudio(){
+    ensureAudio();
+    if (audioCtx && audioCtx.state === 'suspended'){
+      audioCtx.resume().catch(function(){});
+    }
+  }
+
+  // A single synthesized tone with a frequency glide and a quick fade-out.
+  function tone(freq, dur, type, vol, glideTo, delay){
+    if (!soundEnabled || !audioCtx) return;
+    try {
+      var t0 = audioCtx.currentTime + (delay || 0);
+      var osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.setValueAtTime(freq, t0);
+      if (glideTo){
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, glideTo), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(vol || 0.2, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    } catch (e) { /* never let a sound glitch break the game */ }
+  }
+
+  // Short burst of noise, used for the crash/hit sound.
+  function noiseBurst(dur, vol){
+    if (!soundEnabled || !audioCtx) return;
+    try {
+      var bufferSize = Math.max(1, Math.floor(audioCtx.sampleRate * dur));
+      var buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+      var data = buffer.getChannelData(0);
+      for (var i = 0; i < bufferSize; i++){
+        data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+      }
+      var noise = audioCtx.createBufferSource();
+      noise.buffer = buffer;
+      var gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(vol || 0.25, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+      var filter = audioCtx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 800;
+      noise.connect(filter);
+      filter.connect(gain);
+      gain.connect(audioCtx.destination);
+      noise.start();
+    } catch (e) { /* ignore */ }
+  }
+
+  var sfx = {
+    jump: function(){ tone(420, 0.18, 'square', 0.14, 760); },
+    land: function(){ tone(180, 0.08, 'sine', 0.08, 90); },
+    slide: function(){ tone(260, 0.22, 'sawtooth', 0.10, 90); },
+    lane: function(){ tone(500, 0.07, 'triangle', 0.08, 620); },
+    coin: function(){ tone(880, 0.09, 'sine', 0.18, 1320); tone(1320, 0.12, 'sine', 0.14, 1760, 0.05); },
+    step: function(){ tone(120, 0.045, 'sine', 0.035, 90); },
+    hit: function(){
+      noiseBurst(0.35, 0.3);
+      tone(160, 0.4, 'sawtooth', 0.22, 40);
+    },
+    win: function(){
+      tone(523, 0.14, 'triangle', 0.16, null, 0);
+      tone(659, 0.14, 'triangle', 0.16, null, 0.14);
+      tone(784, 0.14, 'triangle', 0.16, null, 0.28);
+      tone(1046, 0.35, 'triangle', 0.2, null, 0.42);
+    }
+  };
+
+  function setSoundEnabled(on){
+    soundEnabled = on;
+    soundToggle.textContent = on ? '🔊' : '🔇';
+  }
+
+  soundToggle.addEventListener('click', function(e){
+    e.stopPropagation();
+    resumeAudio();
+    setSoundEnabled(!soundEnabled);
+  });
+
+  // ---------- INPUT ----------
+  function moveLeft(){
+    if (state !== STATE.RUNNING) return;
+    if (player.lane > 0){
+      player.lane--;
+      player.targetX = laneX(player.lane);
+      sfx.lane();
+    }
+  }
+  function moveRight(){
+    if (state !== STATE.RUNNING) return;
+    if (player.lane < LANES-1){
+      player.lane++;
+      player.targetX = laneX(player.lane);
+      sfx.lane();
+    }
+  }
+  function jump(){
+    if (state !== STATE.RUNNING) return;
+    if (!player.isJumping && !player.isSliding){
+      player.isJumping = true;
+      player.vy = -16.5;
+      sfx.jump();
+    }
+  }
+  function slide(){
+    if (state !== STATE.RUNNING) return;
+    if (!player.isJumping && !player.isSliding){
+      player.isSliding = true;
+      player.slideTimer = 32;
+      sfx.slide();
+    }
+  }
+
+  document.addEventListener('keydown', function(e){
+    resumeAudio();
+    if (state === STATE.MENU || state === STATE.OVER){
+      if (e.key === 'Enter' || e.key === ' '){
+        startGame();
+        e.preventDefault();
+      }
+      return;
+    }
+    switch(e.key){
+      case 'ArrowLeft': case 'a': case 'A': moveLeft(); break;
+      case 'ArrowRight': case 'd': case 'D': moveRight(); break;
+      case 'ArrowUp': case 'w': case 'W': case ' ': jump(); e.preventDefault(); break;
+      case 'ArrowDown': case 's': case 'S': slide(); break;
+    }
+  });
+
+  // touch swipe controls
+  var touchStartX = null, touchStartY = null, touchStartTime = 0;
+  canvas.addEventListener('touchstart', function(e){
+    resumeAudio();
+    var t = e.changedTouches[0];
+    touchStartX = t.clientX;
+    touchStartY = t.clientY;
+    touchStartTime = Date.now();
+  }, {passive:true});
+
+  canvas.addEventListener('touchend', function(e){
+    if (touchStartX === null) return;
+    var t = e.changedTouches[0];
+    var dx = t.clientX - touchStartX;
+    var dy = t.clientY - touchStartY;
+    var adx = Math.abs(dx), ady = Math.abs(dy);
+    var dt = Date.now() - touchStartTime;
+
+    if (state === STATE.MENU || state === STATE.OVER){
+      startGame();
+    } else if (adx > ady && adx > 30){
+      if (dx > 0) moveRight(); else moveLeft();
+    } else if (ady > adx && ady > 30){
+      if (dy < 0) jump(); else slide();
+    } else if (dt < 200 && adx < 15 && ady < 15){
+      jump();
+    }
+    touchStartX = null; touchStartY = null;
+  }, {passive:true});
+
+  overlayButton.addEventListener('click', function(){ resumeAudio(); startGame(); });
+
+  // ---------- SPAWNING ----------
+  function spawnObstacle(){
+    var lane = Math.floor(Math.random() * LANES);
+    var type = Math.random();
+    var obstacle;
+    if (type < 0.34){
+      // low barrier - must jump
+      obstacle = { lane: lane, type: 'low', width: laneWidth*0.6, height: 34, y: 0 };
+    } else if (type < 0.67){
+      // tall barrier - must switch lane
+      obstacle = { lane: lane, type: 'tall', width: laneWidth*0.55, height: 90, y: 0 };
+    } else {
+      // overhead beam - must slide
+      obstacle = { lane: lane, type: 'overhead', width: laneWidth*0.6, height: 30, y: -70 };
+    }
+    obstacle.x = laneX(lane);
+    obstacle.progress = -80; // spawn above screen (world space), moves down via speed
+    obstacles.push(obstacle);
+  }
+
+  function spawnCoinRow(){
+    var lane = Math.floor(Math.random() * LANES);
+    var count = 3 + Math.floor(Math.random()*3);
+    for (var i=0;i<count;i++){
+      coins.push({
+        lane: lane,
+        x: laneX(lane),
+        progress: -80 - i*34,
+        collected:false
+      });
+    }
+  }
+
+  // ---------- UPDATE ----------
+  function update(dt){
+    elapsed += dt;
+    speed = 6.2 + Math.min(elapsed/1000, 60) * 0.06;
+    score += speed * dt * 0.02;
+
+    if (elapsed >= TEMPLE_LENGTH_MS){
+      completeGame();
+      return;
+    }
+
+    // player lane easing
+    player.x += (player.targetX - player.x) * Math.min(1, dt*0.02);
+
+    // jump physics
+    if (player.isJumping){
+      player.y += player.vy * (dt/16.67);
+      player.vy += 0.95 * (dt/16.67);
+      if (player.y >= groundY){
+        player.y = groundY;
+        player.isJumping = false;
+        player.vy = 0;
+      }
+    }
+
+    // slide timer
+    if (player.isSliding){
+      player.slideTimer -= dt/16.67;
+      if (player.slideTimer <= 0){
+        player.isSliding = false;
+      }
+    }
+
+    // soft footstep sound while running on the ground
+    if (!player.isJumping){
+      stepTimer -= dt;
+      if (stepTimer <= 0){
+        sfx.step();
+        stepTimer = Math.max(140, 340 - speed * 12);
+      }
+    }
+
+    // spawn logic
+    spawnTimer -= dt;
+    if (spawnTimer <= 0){
+      spawnObstacle();
+      spawnTimer = Math.max(650, 1250 - elapsed/40);
+    }
+    coinSpawnTimer -= dt;
+    if (coinSpawnTimer <= 0){
+      spawnCoinRow();
+      coinSpawnTimer = 1400 + Math.random()*900;
+    }
+
+    var moveAmt = speed * (dt/16.67) * 6;
+
+    // update obstacles
+    for (var i = obstacles.length-1; i >= 0; i--){
+      var o = obstacles[i];
+      o.progress += moveAmt;
+      if (o.progress > H + 100){
+        obstacles.splice(i,1);
+        continue;
+      }
+      checkObstacleCollision(o);
+    }
+
+    // update coins
+    for (var j = coins.length-1; j >= 0; j--){
+      var c = coins[j];
+      c.progress += moveAmt;
+      if (c.progress > H + 100){
+        coins.splice(j,1);
+        continue;
+      }
+      if (!c.collected) checkCoinCollision(c);
+    }
+
+    // particles
+    for (var k = particles.length-1; k >= 0; k--){
+      var p = particles[k];
+      p.life -= dt;
+      p.x += p.vx; p.y += p.vy; p.vy += 0.3;
+      if (p.life <= 0) particles.splice(k,1);
+    }
+  }
+
+  // Single source of truth for an obstacle's vertical bounds on screen.
+  // Both drawing and collision use this so they always agree.
+  function getObstacleBounds(o){
+    var bottom;
+    if (o.type === 'overhead'){
+      // floats above the path — only reaches down to head height
+      bottom = o.progress - 50;
+    } else {
+      // stands on the path, extends upward from it
+      bottom = o.progress;
+    }
+    return { top: bottom - o.height, bottom: bottom };
+  }
+
+  function checkObstacleCollision(o){
+    if (o.lane !== player.lane) return;
+    var b = getObstacleBounds(o);
+    var oTop = b.top;
+    var oBottom = b.bottom;
+
+    var pTop, pBottom;
+    if (player.isSliding){
+      pTop = groundY + 20; pBottom = groundY + 60;
+    } else if (player.isJumping){
+      pTop = player.y - player.height;
+      pBottom = player.y + 6;
+    } else {
+      pTop = groundY - player.height;
+      pBottom = groundY + 6;
+    }
+
+    var overlapY = (oBottom > pTop) && (oTop < pBottom);
+    if (!overlapY) return;
+
+    // check if action avoids it
+    if (o.type === 'low' && player.isJumping) return;
+    if (o.type === 'overhead' && player.isSliding) return;
+    if (o.type === 'low' || o.type === 'overhead' || o.type === 'tall'){
+      sfx.hit();
+      gameOver();
+    }
+  }
+
+  function checkCoinCollision(c){
+    if (c.lane !== player.lane) return;
+    var cy = c.progress + 40;
+    var pTop, pBottom;
+    if (player.isSliding){ pTop = groundY+20; pBottom = groundY+60; }
+    else if (player.isJumping){ pTop = player.y - player.height; pBottom = player.y; }
+    else { pTop = groundY - player.height; pBottom = groundY; }
+
+    if (cy > pTop-20 && cy < pBottom+20){
+      c.collected = true;
+      coinCount++;
+      score += 15;
+      sfx.coin();
+      for (var i=0;i<6;i++){
+        particles.push({
+          x:c.x, y:cy,
+          vx:(Math.random()-0.5)*4, vy:(Math.random()-1.5)*3,
+          life: 300+Math.random()*200, color:'#ffd542'
+        });
+      }
+    }
+  }
+
+  function gameOver(){
+    state = STATE.OVER;
+    overlayTitle.textContent = 'Game Over';
+    overlayText.textContent = 'Score: ' + Math.floor(score) + '   Coins: ' + coinCount;
+    overlayButton.textContent = 'Run Again';
+    overlay.classList.remove('hidden');
+  }
+
+  function completeGame(){
+    state = STATE.OVER;
+    sfx.win();
+    overlayTitle.textContent = 'Temple Conquered! 🏆';
+    overlayText.textContent = 'You made it through the whole temple! Final Score: ' + Math.floor(score) + '   Coins: ' + coinCount;
+    overlayButton.textContent = 'Run Again';
+    overlay.classList.remove('hidden');
+  }
+
+  function startGame(){
+    resetGame();
+    state = STATE.RUNNING;
+    overlay.classList.add('hidden');
+    progressDisplay.textContent = '0%';
+    lastTime = performance.now();
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(loop);
+  }
+
+  // ---------- DRAW ----------
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+
+    // sky already via CSS background; draw ground
+    ctx.fillStyle = '#b5843f';
+    ctx.fillRect(0, groundY+40, W, H-groundY-40);
+
+    // lane dividers
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+    ctx.lineWidth = 3;
+    for (var l=1; l<LANES; l++){
+      ctx.beginPath();
+      ctx.setLineDash([16,14]);
+      ctx.moveTo(laneWidth*l, groundY-30);
+      ctx.lineTo(laneWidth*l, H);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // stone path texture strip
+    ctx.fillStyle = 'rgba(0,0,0,0.08)';
+    for (var s=0; s<6; s++){
+      ctx.fillRect(20 + s*70 - ((elapsed*0.15)%70), groundY+50, 40, 10);
+    }
+
+    // coins
+    coins.forEach(function(c){
+      if (c.collected) return;
+      var cy = c.progress + 40;
+      if (cy < -20 || cy > H+20) return;
+      ctx.save();
+      ctx.translate(c.x, cy);
+      ctx.fillStyle = '#ffd542';
+      ctx.strokeStyle = '#b8860b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0,0,11,0,Math.PI*2);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#b8860b';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('$', 0, 1);
+      ctx.restore();
+    });
+
+    // obstacles
+    obstacles.forEach(function(o){
+      var bounds = getObstacleBounds(o);
+      if (bounds.bottom < -150 || bounds.top > H + 150) return;
+      var oy = bounds.top;
+      ctx.save();
+      if (o.type === 'low'){
+        ctx.fillStyle = '#7a4b2a';
+        ctx.fillRect(o.x - o.width/2, oy, o.width, o.height);
+        ctx.fillStyle = '#5c3520';
+        ctx.fillRect(o.x - o.width/2, oy, o.width, 8);
+      } else if (o.type === 'tall'){
+        ctx.fillStyle = '#8a8a8a';
+        ctx.fillRect(o.x - o.width/2, oy, o.width, o.height);
+        ctx.fillStyle = '#6b6b6b';
+        for (var bl=0; bl<3; bl++){
+          ctx.fillRect(o.x - o.width/2, oy + bl*30, o.width, 4);
+        }
+      } else if (o.type === 'overhead'){
+        ctx.fillStyle = '#5c4530';
+        ctx.fillRect(o.x - o.width/2, oy, o.width, o.height);
+      }
+      ctx.restore();
+    });
+
+    // particles
+    particles.forEach(function(p){
+      ctx.globalAlpha = Math.max(0, p.life/500);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3, 0, Math.PI*2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    });
+
+    // player
+    drawPlayer();
+  }
+
+  function drawPlayer(){
+    ctx.save();
+    var px = player.x;
+    var py;
+    var w = player.width, h = player.height;
+
+    if (player.isSliding){
+      h = h*0.55;
+      py = groundY - h;
+    } else if (player.isJumping){
+      py = player.y - h;
+    } else {
+      py = groundY - h;
+    }
+
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath();
+    ctx.ellipse(px, groundY+6, w*0.45, 8, 0,0,Math.PI*2);
+    ctx.fill();
+
+    // body
+    ctx.fillStyle = '#e0552b';
+    roundRect(px-w/2, py, w, h, 10);
+    ctx.fill();
+
+    // head
+    ctx.fillStyle = '#f4c49a';
+    ctx.beginPath();
+    ctx.arc(px, py-6, w*0.32, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  // ---------- LOOP ----------
+  function loop(now){
+    var dt = Math.min(40, now - lastTime);
+    lastTime = now;
+
+    if (state === STATE.RUNNING){
+      update(dt);
+      draw();
+      scoreDisplay.textContent = 'Score: ' + Math.floor(score);
+      coinDisplay.textContent = 'Coins: ' + coinCount;
+      progressDisplay.textContent = Math.min(100, Math.floor((elapsed / TEMPLE_LENGTH_MS) * 100)) + '%';
+      rafId = requestAnimationFrame(loop);
+    }
+  }
+
+  // initial idle render
+  resetGame();
+  draw();
+
+})();
+</script>
+</body>
+</html>
